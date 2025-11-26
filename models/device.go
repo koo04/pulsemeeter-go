@@ -41,3 +41,11 @@ type SourceOutput struct {
 	Volume      float32
 	Muted       bool
 }
+
+// Loopback represents an active loopback module
+type Loopback struct {
+	ModuleIndex uint32
+	SourceName  string
+	SinkName    string
+	Description string // Human-readable description
+}

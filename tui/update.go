@@ -2,9 +2,11 @@ package tui
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/charmbracelet/bubbles/key"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/koo04/pulsemeeter-go/models"
 )
 
 // Update handles messages and updates the model
@@ -32,6 +34,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.sources = msg.sources
 		m.sinkInputs = msg.sinkInputs
 		m.sourceOutputs = msg.sourceOutputs
+		m.loopbacks = msg.loopbacks
 
 		// Reset cursor if it's out of bounds
 		if m.cursor >= m.getCurrentListLength() {
@@ -42,6 +45,40 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case clearMessageMsg:
 		m.message = ""
 		return m, nil
+
+	case setupMixLoopbacksMsg:
+		// Find the mix sink that was just created
+		var mixSink *models.Sink
+		for i := range m.sinks {
+			if m.sinks[i].Name == msg.mixName {
+				mixSink = &m.sinks[i]
+				break
+			}
+		}
+
+		if mixSink == nil {
+			m.message = "Failed to find mix sink"
+			return m, clearMessageCmd()
+		}
+
+		// Create loopbacks from selected sources to the mix sink
+		for _, srcIdx := range msg.sourceIdxs {
+			if srcIdx < len(m.sources) {
+				source := m.sources[srcIdx]
+				m.pulseClient.CreateLoopback(source.Name, mixSink.Name)
+			}
+		}
+
+		// Create loopback from mix monitor to output sink
+		if msg.outputIdx < len(m.sinks) {
+			outputSink := m.sinks[msg.outputIdx]
+			mixMonitor := mixSink.Name + ".monitor"
+			m.pulseClient.CreateLoopback(mixMonitor, outputSink.Name)
+		}
+
+		m.message = fmt.Sprintf("Mix '%s' created with %d sources", m.quickMixName, len(msg.sourceIdxs))
+		m.inputMode = InputNone
+		return m, clearMessageCmd()
 	}
 
 	return m, nil
@@ -84,6 +121,11 @@ func (m Model) handleKeyPress(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleLoopbackCommand()
 	}
 
+	// Quick Mix
+	if key.Matches(msg, m.keys.QuickMix) {
+		return m.handleQuickMixCommand()
+	}
+
 	// Navigation
 	if key.Matches(msg, m.keys.Up) {
 		m.cursor--
@@ -103,7 +145,7 @@ func (m Model) handleKeyPress(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	// Switch section
 	if key.Matches(msg, m.keys.Tab) {
-		m.currentView = (m.currentView + 1) % 4
+		m.currentView = (m.currentView + 1) % 5
 		m.cursor = 0
 		return m, nil
 	}
@@ -318,11 +360,44 @@ func (m Model) handleDeleteCommand() (Model, tea.Cmd) {
 				m.message = fmt.Sprintf("Invalid module index for device: %s", sink.Description)
 				return m, clearMessageCmd()
 			}
+
+			// Check if this is a mix (starts with "mix_")
+			isMix := len(sink.Name) >= 4 && sink.Name[:4] == "mix_"
+
+			// If this is a mix, delete all loopbacks first to prevent orphaned loopbacks
+			if isMix && len(m.loopbacks) > 0 {
+				for _, loopback := range m.loopbacks {
+					m.pulseClient.DeleteVirtualDevice(loopback.ModuleIndex)
+				}
+			}
+
+			// Delete the sink
 			if err := m.pulseClient.DeleteVirtualDevice(sink.ModuleIndex); err != nil {
 				m.message = fmt.Sprintf("Failed to delete device: %v", err)
 				return m, clearMessageCmd()
 			}
-			m.message = fmt.Sprintf("Deleted device: %s", sink.Description)
+
+			// If deleting a virtual sink, also delete any associated remapped sources
+			// Look for sources with names like "<sink_name>_remap" or "<sink_name>.monitor"
+			for _, source := range m.sources {
+				if source.IsVirtual {
+					// Check if source name starts with the sink name
+					if len(source.Name) > len(sink.Name) {
+						prefix := source.Name[:len(sink.Name)]
+						if prefix == sink.Name {
+							// This source belongs to the sink we're deleting
+							m.pulseClient.DeleteVirtualDevice(source.ModuleIndex)
+						}
+					}
+				}
+			}
+
+			// Provide appropriate feedback message
+			if isMix {
+				m.message = fmt.Sprintf("Deleted mix: %s (loopbacks auto-cleaned)", sink.Description)
+			} else {
+				m.message = fmt.Sprintf("Deleted device: %s", sink.Description)
+			}
 			return m, tea.Batch(loadDevices(m.pulseClient), clearMessageCmd())
 		}
 	case ViewSources:
@@ -342,6 +417,17 @@ func (m Model) handleDeleteCommand() (Model, tea.Cmd) {
 				return m, clearMessageCmd()
 			}
 			m.message = fmt.Sprintf("Deleted device: %s", source.Description)
+			return m, tea.Batch(loadDevices(m.pulseClient), clearMessageCmd())
+		}
+	case ViewLoopbacks:
+		if len(m.loopbacks) > 0 && m.cursor < len(m.loopbacks) {
+			loopback := m.loopbacks[m.cursor]
+
+			if err := m.pulseClient.DeleteVirtualDevice(loopback.ModuleIndex); err != nil {
+				m.message = fmt.Sprintf("Failed to delete loopback: %v", err)
+				return m, clearMessageCmd()
+			}
+			m.message = fmt.Sprintf("Deleted loopback: %s", loopback.Description)
 			return m, tea.Batch(loadDevices(m.pulseClient), clearMessageCmd())
 		}
 	}
@@ -368,6 +454,17 @@ func (m Model) handleLoopbackCommand() (Model, tea.Cmd) {
 	return m, nil
 }
 
+// handleQuickMixCommand initiates quick mix setup
+func (m Model) handleQuickMixCommand() (Model, tea.Cmd) {
+	m.inputMode = InputQuickMix
+	m.quickMixStep = 0
+	m.quickMixName = ""
+	m.quickMixSources = []int{}
+	m.routingCursor = 0
+	m.mixSelecting = false
+	return m, nil
+}
+
 // handleInputMode handles keyboard input when in an input mode
 func (m Model) handleInputMode(msg tea.KeyMsg) (Model, tea.Cmd) {
 	switch msg.String() {
@@ -386,13 +483,38 @@ func (m Model) handleInputMode(msg tea.KeyMsg) (Model, tea.Cmd) {
 				m.inputValue = m.inputValue[:len(m.inputValue)-1]
 			}
 		}
+		if m.inputMode == InputQuickMix && m.quickMixStep == 0 {
+			if len(m.quickMixName) > 0 {
+				m.quickMixName = m.quickMixName[:len(m.quickMixName)-1]
+			}
+		}
+		return m, nil
+
+	case " ":
+		// Space key to toggle source selection in quick mix
+		if m.inputMode == InputQuickMix && m.quickMixStep == 1 {
+			// Toggle selection of current source
+			found := false
+			for i, idx := range m.quickMixSources {
+				if idx == m.routingCursor {
+					// Remove from selection
+					m.quickMixSources = append(m.quickMixSources[:i], m.quickMixSources[i+1:]...)
+					found = true
+					break
+				}
+			}
+			if !found {
+				// Add to selection
+				m.quickMixSources = append(m.quickMixSources, m.routingCursor)
+			}
+		}
 		return m, nil
 
 	case "up", "k":
-		if m.inputMode == InputRouteSinkInput || m.inputMode == InputRouteSourceOutput || m.inputMode == InputCreateLoopback {
+		if m.inputMode == InputRouteSinkInput || m.inputMode == InputRouteSourceOutput || m.inputMode == InputCreateLoopback || m.inputMode == InputQuickMix {
 			m.routingCursor--
 			if m.routingCursor < 0 {
-				if m.inputMode == InputRouteSinkInput || (m.inputMode == InputCreateLoopback && m.loopbackStep == 1) {
+				if m.inputMode == InputRouteSinkInput || (m.inputMode == InputCreateLoopback && m.loopbackStep == 1) || (m.inputMode == InputQuickMix && m.quickMixStep == 2) {
 					m.routingCursor = len(m.sinks) - 1
 				} else {
 					m.routingCursor = len(m.sources) - 1
@@ -402,9 +524,9 @@ func (m Model) handleInputMode(msg tea.KeyMsg) (Model, tea.Cmd) {
 		return m, nil
 
 	case "down", "j":
-		if m.inputMode == InputRouteSinkInput || m.inputMode == InputRouteSourceOutput || m.inputMode == InputCreateLoopback {
+		if m.inputMode == InputRouteSinkInput || m.inputMode == InputRouteSourceOutput || m.inputMode == InputCreateLoopback || m.inputMode == InputQuickMix {
 			m.routingCursor++
-			if m.inputMode == InputRouteSinkInput || (m.inputMode == InputCreateLoopback && m.loopbackStep == 1) {
+			if m.inputMode == InputRouteSinkInput || (m.inputMode == InputCreateLoopback && m.loopbackStep == 1) || (m.inputMode == InputQuickMix && m.quickMixStep == 2) {
 				if m.routingCursor >= len(m.sinks) {
 					m.routingCursor = 0
 				}
@@ -421,6 +543,11 @@ func (m Model) handleInputMode(msg tea.KeyMsg) (Model, tea.Cmd) {
 		if m.inputMode == InputCreateSink || m.inputMode == InputCreateSource {
 			if len(msg.String()) == 1 {
 				m.inputValue += msg.String()
+			}
+		}
+		if m.inputMode == InputQuickMix && m.quickMixStep == 0 {
+			if len(msg.String()) == 1 {
+				m.quickMixName += msg.String()
 			}
 		}
 	}
@@ -502,7 +629,80 @@ func (m Model) handleInputSubmit() (Model, tea.Cmd) {
 			}
 			m.inputMode = InputNone
 		}
+
+	case InputQuickMix:
+		if m.quickMixStep == 0 {
+			// Step 0: Name entry
+			if m.quickMixName != "" {
+				m.quickMixStep = 1
+				m.routingCursor = 0
+			}
+		} else if m.quickMixStep == 1 {
+			// Step 1: Source selection (already collected in quickMixSources)
+			if len(m.quickMixSources) > 0 {
+				m.quickMixStep = 2
+				m.routingCursor = 0
+			}
+		} else {
+			// Step 2: Create mix sink and loopbacks
+			if m.routingCursor < len(m.sinks) {
+				outputSink := m.sinks[m.routingCursor]
+
+				// Validate: Check for potential feedback loop
+				// If any selected source is a physical input (non-virtual, non-monitor)
+				// and the output is a physical device, warn about feedback
+				hasPhysicalInput := false
+				for _, srcIdx := range m.quickMixSources {
+					if srcIdx < len(m.sources) {
+						source := m.sources[srcIdx]
+						// Physical input if not virtual and not a monitor (monitors end with .monitor)
+						isMonitor := len(source.Name) > 8 && source.Name[len(source.Name)-8:] == ".monitor"
+						if !source.IsVirtual && !isMonitor {
+							hasPhysicalInput = true
+							break
+						}
+					}
+				}
+
+				// If we have physical input and physical output, prevent feedback loop
+				if hasPhysicalInput && !outputSink.IsVirtual {
+					m.message = "⚠ Cannot route physical mic to physical speakers (feedback loop). Use virtual sink or headphones."
+					m.inputMode = InputNone
+					return m, clearMessageCmd()
+				}
+
+				mixName := "mix_" + m.quickMixName
+
+				// Create the virtual mix sink
+				_, err := m.pulseClient.CreateVirtualSink(mixName, m.quickMixName+" Mix")
+				if err != nil {
+					m.message = fmt.Sprintf("Failed to create mix sink: %v", err)
+					m.inputMode = InputNone
+					return m, clearMessageCmd()
+				}
+
+				// Wait a moment and reload to get the new sink
+				return m, tea.Batch(
+					loadDevices(m.pulseClient),
+					tea.Tick(500*time.Millisecond, func(time.Time) tea.Msg {
+						return setupMixLoopbacksMsg{
+							mixName:    mixName,
+							sourceIdxs: m.quickMixSources,
+							outputIdx:  m.routingCursor,
+						}
+					}),
+				)
+			}
+			m.inputMode = InputNone
+		}
 	}
 
 	return m, nil
+}
+
+// setupMixLoopbacksMsg is sent after creating a mix sink to set up loopbacks
+type setupMixLoopbacksMsg struct {
+	mixName    string
+	sourceIdxs []int
+	outputIdx  int
 }

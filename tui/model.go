@@ -16,6 +16,7 @@ const (
 	ViewSources
 	ViewSinkInputs
 	ViewSourceOutputs
+	ViewLoopbacks
 )
 
 // InputMode represents what kind of input the user is providing
@@ -28,6 +29,7 @@ const (
 	InputRouteSinkInput
 	InputRouteSourceOutput
 	InputCreateLoopback
+	InputQuickMix
 )
 
 // Model represents the application state
@@ -39,6 +41,7 @@ type Model struct {
 	sources       []models.Source
 	sinkInputs    []models.SinkInput
 	sourceOutputs []models.SourceOutput
+	loopbacks     []models.Loopback
 
 	// UI state
 	currentView ViewMode
@@ -56,6 +59,13 @@ type Model struct {
 	// Loopback state
 	loopbackStep   int // 0 = select source, 1 = select sink
 	loopbackSource int // Selected source index for loopback
+
+	// Quick Mix state
+	quickMixStep    int    // 0 = name, 1 = select sources, 2 = select output
+	quickMixName    string // Name for the mix sink
+	quickMixSources []int  // Selected source indices to mix
+	quickMixOutput  int    // Selected output sink index
+	mixSelecting    bool   // Whether currently selecting sources
 
 	// Terminal dimensions
 	width  int
@@ -78,6 +88,7 @@ type keyMap struct {
 	Delete   key.Binding
 	Route    key.Binding
 	Loopback key.Binding
+	QuickMix key.Binding
 	Help     key.Binding
 	Quit     key.Binding
 	Enter    key.Binding
@@ -131,6 +142,10 @@ func defaultKeyMap() keyMap {
 			key.WithKeys("l"),
 			key.WithHelp("l", "create loopback"),
 		),
+		QuickMix: key.NewBinding(
+			key.WithKeys("x"),
+			key.WithHelp("x", "quick mix"),
+		),
 		Enter: key.NewBinding(
 			key.WithKeys("enter"),
 		),
@@ -176,6 +191,7 @@ type devicesLoadedMsg struct {
 	sources       []models.Source
 	sinkInputs    []models.SinkInput
 	sourceOutputs []models.SourceOutput
+	loopbacks     []models.Loopback
 	err           error
 }
 
@@ -209,11 +225,17 @@ func loadDevices(pc *models.PulseClient) tea.Cmd {
 			return devicesLoadedMsg{err: err4}
 		}
 
+		loopbacks, err5 := pc.ListLoopbacks()
+		if err5 != nil {
+			return devicesLoadedMsg{err: err5}
+		}
+
 		return devicesLoadedMsg{
 			sinks:         sinks,
 			sources:       sources,
 			sinkInputs:    sinkInputs,
 			sourceOutputs: sourceOutputs,
+			loopbacks:     loopbacks,
 		}
 	}
 }
@@ -239,6 +261,8 @@ func (m Model) getCurrentListLength() int {
 		return len(m.sinkInputs)
 	case ViewSourceOutputs:
 		return len(m.sourceOutputs)
+	case ViewLoopbacks:
+		return len(m.loopbacks)
 	}
 	return 0
 }

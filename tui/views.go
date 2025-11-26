@@ -79,6 +79,8 @@ func (m Model) View() string {
 	b.WriteString("\n")
 	b.WriteString(m.renderSection("Applications Recording Audio", ViewSourceOutputs, m.sourceOutputs))
 	b.WriteString("\n")
+	b.WriteString(m.renderSection("Active Loopbacks", ViewLoopbacks, m.loopbacks))
+	b.WriteString("\n")
 
 	// Temporary message (if any)
 	if m.message != "" {
@@ -143,6 +145,15 @@ func (m Model) renderSection(title string, view ViewMode, items interface{}) str
 				b.WriteString(m.renderSourceOutput(output, i, view))
 			}
 		}
+	case []models.Loopback:
+		if len(v) == 0 {
+			b.WriteString(itemStyle.Render("(No active loopbacks)"))
+			b.WriteString("\n")
+		} else {
+			for i, loopback := range v {
+				b.WriteString(m.renderLoopback(loopback, i, view))
+			}
+		}
 	}
 
 	return b.String()
@@ -192,7 +203,16 @@ func (m Model) renderSource(source models.Source, index int, view ViewMode) stri
 		virtualIndicator = " [VIRTUAL]"
 	}
 
-	line := fmt.Sprintf("%s  %s%s%s", source.Description, volumeBar, muteIndicator, virtualIndicator)
+	// Add type indicator to distinguish monitors from physical inputs
+	typeIndicator := ""
+	isMonitor := len(source.Name) > 8 && source.Name[len(source.Name)-8:] == ".monitor"
+	if isMonitor {
+		typeIndicator = " 🔊" // Monitor (output capture)
+	} else if !source.IsVirtual {
+		typeIndicator = " 🎤" // Physical microphone
+	}
+
+	line := fmt.Sprintf("%s%s  %s%s%s", source.Description, typeIndicator, volumeBar, muteIndicator, virtualIndicator)
 
 	if source.Muted {
 		line = mutedStyle.Render(line)
@@ -248,6 +268,18 @@ func (m Model) renderSourceOutput(output models.SourceOutput, index int, view Vi
 	return itemStyle.Render("  "+line) + "\n"
 }
 
+// renderLoopback renders a single loopback
+func (m Model) renderLoopback(loopback models.Loopback, index int, view ViewMode) string {
+	isSelected := m.currentView == view && m.cursor == index
+
+	line := loopback.Description
+
+	if isSelected {
+		return selectedItemStyle.Render("▶ "+line) + "\n"
+	}
+	return itemStyle.Render("  "+line) + "\n"
+}
+
 // renderVolumeBar creates a visual volume bar
 func renderVolumeBar(volume float32, muted bool) string {
 	const barLength = 10
@@ -276,9 +308,11 @@ func (m Model) renderHelp() string {
 
 	switch m.currentView {
 	case ViewSinks, ViewSources:
-		return helpStyle.Render(baseHelp + "  C: create virtual  D: delete  L: loopback  Q: quit")
+		return helpStyle.Render(baseHelp + "  C: create  D: delete  L: loopback  X: quick mix  Q: quit")
 	case ViewSinkInputs, ViewSourceOutputs:
 		return helpStyle.Render(baseHelp + "  Enter: route app  Q: quit")
+	case ViewLoopbacks:
+		return helpStyle.Render(baseHelp + "  D: delete loopback  Q: quit")
 	}
 
 	return helpStyle.Render(baseHelp + "  Q: quit")
@@ -352,10 +386,19 @@ func (m Model) renderInputMode() string {
 			b.WriteString("Step 1: Select SOURCE (what to loop FROM):\n\n")
 
 			for i, source := range m.sources {
+				// Add type indicator
+				typeIndicator := ""
+				isMonitor := len(source.Name) > 8 && source.Name[len(source.Name)-8:] == ".monitor"
+				if isMonitor {
+					typeIndicator = " 🔊"
+				} else if !source.IsVirtual {
+					typeIndicator = " 🎤"
+				}
+
 				if i == m.routingCursor {
-					b.WriteString(routingStyle.Render(fmt.Sprintf("▶ %s\n", source.Description)))
+					b.WriteString(routingStyle.Render(fmt.Sprintf("▶ %s%s\n", source.Description, typeIndicator)))
 				} else {
-					b.WriteString(itemStyle.Render(fmt.Sprintf("  %s\n", source.Description)))
+					b.WriteString(itemStyle.Render(fmt.Sprintf("  %s%s\n", source.Description, typeIndicator)))
 				}
 			}
 
@@ -381,6 +424,78 @@ func (m Model) renderInputMode() string {
 
 			b.WriteString("\n")
 			b.WriteString(helpStyle.Render("↑/↓: navigate  Enter: create  Esc: cancel"))
+		}
+
+	case InputQuickMix:
+		if m.quickMixStep == 0 {
+			// Step 0: Enter name
+			b.WriteString(inputStyle.Render(" Quick Mix Setup "))
+			b.WriteString("\n\n")
+			b.WriteString("Step 1: Enter mix name: ")
+			b.WriteString(m.quickMixName)
+			b.WriteString("_\n\n")
+			b.WriteString(helpStyle.Render("Type name  Enter: next  Esc: cancel"))
+		} else if m.quickMixStep == 1 {
+			// Step 1: Select sources to mix
+			b.WriteString(inputStyle.Render(fmt.Sprintf(" Quick Mix: %s ", m.quickMixName)))
+			b.WriteString("\n\n")
+			b.WriteString("Step 2: Select sources to MIX (Space to toggle):\n\n")
+
+			for i, source := range m.sources {
+				selected := false
+				for _, idx := range m.quickMixSources {
+					if idx == i {
+						selected = true
+						break
+					}
+				}
+
+				prefix := "  "
+				if i == m.routingCursor {
+					prefix = "▶ "
+				}
+
+				checkbox := "[ ]"
+				if selected {
+					checkbox = "[✓]"
+				}
+
+				// Add type indicator to distinguish monitors from physical inputs
+				typeIndicator := ""
+				isMonitor := len(source.Name) > 8 && source.Name[len(source.Name)-8:] == ".monitor"
+				if isMonitor {
+					typeIndicator = " 🔊" // Monitor (output capture)
+				} else if !source.IsVirtual {
+					typeIndicator = " 🎤" // Physical microphone
+				}
+
+				line := fmt.Sprintf("%s%s %s%s\n", prefix, checkbox, source.Description, typeIndicator)
+				if i == m.routingCursor {
+					b.WriteString(routingStyle.Render(line))
+				} else {
+					b.WriteString(itemStyle.Render(line))
+				}
+			}
+
+			b.WriteString("\n")
+			b.WriteString(helpStyle.Render(fmt.Sprintf("↑/↓: navigate  Space: toggle  Enter: next (%d selected)  Esc: cancel", len(m.quickMixSources))))
+		} else {
+			// Step 2: Select output
+			b.WriteString(inputStyle.Render(fmt.Sprintf(" Quick Mix: %s ", m.quickMixName)))
+			b.WriteString("\n\n")
+			b.WriteString(fmt.Sprintf("Mixing %d sources\n\n", len(m.quickMixSources)))
+			b.WriteString("Step 3: Select OUTPUT device (where to hear the mix):\n\n")
+
+			for i, sink := range m.sinks {
+				if i == m.routingCursor {
+					b.WriteString(routingStyle.Render(fmt.Sprintf("▶ %s\n", sink.Description)))
+				} else {
+					b.WriteString(itemStyle.Render(fmt.Sprintf("  %s\n", sink.Description)))
+				}
+			}
+
+			b.WriteString("\n")
+			b.WriteString(helpStyle.Render("↑/↓: navigate  Enter: create mix  Esc: cancel"))
 		}
 	}
 

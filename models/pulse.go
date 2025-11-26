@@ -63,13 +63,17 @@ func (pc *PulseClient) ListSinks() ([]Sink, error) {
 		// Works with both PulseAudio and PipeWire
 		// Check multiple indicators:
 		// 1. Driver is module-null-sink.c (PulseAudio)
-		// 2. Sink name starts with virtual_sink_ or virtual_source_ (our created devices)
+		// 2. Sink name starts with virtual_sink_ or mix_ (our created devices)
 		// 3. device.class is "abstract" or empty (virtual devices)
 		// 4. ModuleIndex is not 4294967295 (max uint32, indicating system device)
 		isVirtual := s.Driver == "module-null-sink.c"
 		if !isVirtual {
 			// Check if this is a virtual device by name (our convention)
 			if len(s.SinkName) >= 13 && s.SinkName[:13] == "virtual_sink_" {
+				isVirtual = true
+			}
+			// Also check for mix sinks created by Quick Mix
+			if !isVirtual && len(s.SinkName) >= 4 && s.SinkName[:4] == "mix_" {
 				isVirtual = true
 			}
 		}
@@ -124,17 +128,41 @@ func (pc *PulseClient) ListSources() ([]Source, error) {
 			description = string(desc)
 		}
 
+		// Check if this is a monitor source (name ends with .monitor)
+		isMonitor := len(s.SourceName) > 8 && s.SourceName[len(s.SourceName)-8:] == ".monitor"
+		if isMonitor {
+			// If it's a monitor of one of our virtual sinks, improve the description
+			// Remove .monitor suffix to get the sink name
+			sinkName := s.SourceName[:len(s.SourceName)-8]
+
+			// Check if this is a virtual sink we created
+			if (len(sinkName) >= 13 && sinkName[:13] == "virtual_sink_") || (len(sinkName) >= 4 && sinkName[:4] == "mix_") {
+				// Append "Monitor" to the description if not already there
+				if len(description) < 8 || description[len(description)-7:] != "Monitor" {
+					description = description + " Monitor"
+				}
+			}
+		}
+
 		// Detect if this is a virtual device (monitor source from null sink)
 		// Works with both PulseAudio and PipeWire
 		// Check multiple indicators:
 		// 1. Driver is module-null-sink.c (PulseAudio)
-		// 2. Source name starts with virtual_source_ (our created devices)
+		// 2. Source name starts with virtual_source_ or mix_ (our created devices)
 		// 3. device.class is "abstract" or empty (virtual devices)
 		// 4. ModuleIndex is not 4294967295 (max uint32, indicating system device)
 		isVirtual := s.Driver == "module-null-sink.c"
 		if !isVirtual {
 			// Check if this is a virtual device by name (our convention)
 			if len(s.SourceName) >= 15 && s.SourceName[:15] == "virtual_source_" {
+				isVirtual = true
+			}
+			// Also check for mix sources (monitors) created by Quick Mix
+			if !isVirtual && len(s.SourceName) >= 4 && s.SourceName[:4] == "mix_" {
+				isVirtual = true
+			}
+			// Also check for remapped sources (end with _remap)
+			if !isVirtual && len(s.SourceName) >= 6 && s.SourceName[len(s.SourceName)-6:] == "_remap" {
 				isVirtual = true
 			}
 		}
@@ -428,6 +456,7 @@ func (pc *PulseClient) SetSourceOutputMute(sourceOutputIndex uint32, muted bool)
 
 // CreateVirtualSink creates a null sink (virtual output device)
 func (pc *PulseClient) CreateVirtualSink(name string, description string) (uint32, error) {
+	// Create the null sink - its monitor will automatically be available
 	args := fmt.Sprintf("sink_name=%s sink_properties=device.description=\"%s\"", name, description)
 
 	var reply proto.LoadModuleReply
@@ -440,6 +469,8 @@ func (pc *PulseClient) CreateVirtualSink(name string, description string) (uint3
 		return 0, fmt.Errorf("failed to create virtual sink: %w", err)
 	}
 
+	// Return the sink's module index
+	// The monitor source is automatically created by PipeWire
 	return reply.ModuleIndex, nil
 }
 
@@ -459,6 +490,39 @@ func (pc *PulseClient) CreateVirtualSource(name string, description string) (uin
 	}
 
 	return reply.ModuleIndex, nil
+}
+
+// CreateRemappedSource creates a virtual source from a monitor that applications can use
+// Instead of module-remap-source, we use module-null-sink which creates a proper source
+func (pc *PulseClient) CreateRemappedSource(masterSource string, name string, description string) (uint32, error) {
+	// Create a null sink whose monitor will be the capturable source
+	// Then we'll need to loop the original monitor to this sink
+	args := fmt.Sprintf("sink_name=%s_capture sink_properties=device.description=\"%s\"",
+		name, description)
+
+	var reply proto.LoadModuleReply
+	err := pc.client.RawRequest(&proto.LoadModule{
+		Name: "module-null-sink",
+		Args: args,
+	}, &reply)
+
+	if err != nil {
+		return 0, fmt.Errorf("failed to create capture sink: %w", err)
+	}
+
+	sinkModuleIndex := reply.ModuleIndex
+
+	// Create a loopback from the master source to this capture sink
+	// This makes the audio flow through the sink so its monitor captures it
+	captureSinkName := name + "_capture"
+	_, err = pc.CreateLoopback(masterSource, captureSinkName)
+	if err != nil {
+		// Clean up the sink if loopback fails
+		pc.DeleteVirtualDevice(sinkModuleIndex)
+		return 0, fmt.Errorf("failed to create capture loopback: %w", err)
+	}
+
+	return sinkModuleIndex, nil
 }
 
 // DeleteVirtualDevice removes a virtual device by unloading its module
@@ -518,6 +582,58 @@ func (pc *PulseClient) MoveSourceOutputToSource(sourceOutputIndex uint32, source
 	}
 
 	return nil
+}
+
+// ListLoopbacks retrieves all active loopback modules
+func (pc *PulseClient) ListLoopbacks() ([]Loopback, error) {
+	var loopbacks []Loopback
+
+	var modulesReply proto.GetModuleInfoListReply
+	err := pc.client.RawRequest(&proto.GetModuleInfoList{}, &modulesReply)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list modules: %w", err)
+	}
+
+	// Find all module-loopback modules
+	for _, m := range modulesReply {
+		if m.ModuleName == "module-loopback" {
+			// We can't easily parse module arguments without additional info
+			// So we'll just show the module index for identification
+			description := fmt.Sprintf("Loopback #%d", m.ModuleIndex)
+
+			loopback := Loopback{
+				ModuleIndex: m.ModuleIndex,
+				SourceName:  "",
+				SinkName:    "",
+				Description: description,
+			}
+			loopbacks = append(loopbacks, loopback)
+		}
+	}
+
+	return loopbacks, nil
+}
+
+// Helper function to find argument key in module args
+func findArgValue(args, key string) int {
+	for i := 0; i < len(args)-len(key); i++ {
+		if args[i:i+len(key)] == key {
+			return i + len(key)
+		}
+	}
+	return -1
+}
+
+// Helper function to extract value from module args (until space or end)
+func extractValue(args string) string {
+	result := ""
+	for i := 0; i < len(args); i++ {
+		if args[i] == ' ' {
+			break
+		}
+		result += string(args[i])
+	}
+	return result
 }
 
 // GetModuleInfo retrieves information about loaded modules to identify virtual devices
