@@ -18,6 +18,18 @@ const (
 	ViewSourceOutputs
 )
 
+// InputMode represents what kind of input the user is providing
+type InputMode int
+
+const (
+	InputNone InputMode = iota
+	InputCreateSink
+	InputCreateSource
+	InputRouteSinkInput
+	InputRouteSourceOutput
+	InputCreateLoopback
+)
+
 // Model represents the application state
 type Model struct {
 	pulseClient *models.PulseClient
@@ -32,6 +44,18 @@ type Model struct {
 	currentView ViewMode
 	cursor      int // Currently selected item in the current view
 	err         error
+	message     string // Temporary message shown at bottom
+
+	// Input mode
+	inputMode  InputMode
+	inputValue string
+
+	// Routing state
+	routingCursor int // For selecting destination when routing
+
+	// Loopback state
+	loopbackStep   int // 0 = select source, 1 = select sink
+	loopbackSource int // Selected source index for loopback
 
 	// Terminal dimensions
 	width  int
@@ -43,15 +67,21 @@ type Model struct {
 
 // keyMap defines keyboard shortcuts
 type keyMap struct {
-	Up      key.Binding
-	Down    key.Binding
-	Left    key.Binding
-	Right   key.Binding
-	Tab     key.Binding
-	Mute    key.Binding
-	Refresh key.Binding
-	Help    key.Binding
-	Quit    key.Binding
+	Up       key.Binding
+	Down     key.Binding
+	Left     key.Binding
+	Right    key.Binding
+	Tab      key.Binding
+	Mute     key.Binding
+	Refresh  key.Binding
+	Create   key.Binding
+	Delete   key.Binding
+	Route    key.Binding
+	Loopback key.Binding
+	Help     key.Binding
+	Quit     key.Binding
+	Enter    key.Binding
+	Esc      key.Binding
 }
 
 // Default key bindings
@@ -84,6 +114,28 @@ func defaultKeyMap() keyMap {
 		Refresh: key.NewBinding(
 			key.WithKeys("r"),
 			key.WithHelp("r", "refresh"),
+		),
+		Create: key.NewBinding(
+			key.WithKeys("c"),
+			key.WithHelp("c", "create virtual"),
+		),
+		Delete: key.NewBinding(
+			key.WithKeys("d"),
+			key.WithHelp("d", "delete virtual"),
+		),
+		Route: key.NewBinding(
+			key.WithKeys("enter", " "),
+			key.WithHelp("enter", "route app"),
+		),
+		Loopback: key.NewBinding(
+			key.WithKeys("l"),
+			key.WithHelp("l", "create loopback"),
+		),
+		Enter: key.NewBinding(
+			key.WithKeys("enter"),
+		),
+		Esc: key.NewBinding(
+			key.WithKeys("esc"),
 		),
 		Help: key.NewBinding(
 			key.WithKeys("?"),
@@ -164,6 +216,16 @@ func loadDevices(pc *models.PulseClient) tea.Cmd {
 			sourceOutputs: sourceOutputs,
 		}
 	}
+}
+
+// clearMessageMsg is sent to clear temporary messages
+type clearMessageMsg struct{}
+
+// clearMessageCmd returns a command that clears the message after a delay
+func clearMessageCmd() tea.Cmd {
+	return tea.Tick(3*time.Second, func(time.Time) tea.Msg {
+		return clearMessageMsg{}
+	})
 }
 
 // getCurrentListLength returns the length of the currently active list

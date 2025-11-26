@@ -40,12 +40,28 @@ var (
 	errorStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#FF0000")).
 			Bold(true)
+
+	inputStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#FAFAFA")).
+			Background(lipgloss.Color("#7D56F4")).
+			Bold(true).
+			Padding(1, 2)
+
+	routingStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#FFA500")).
+			Bold(true).
+			Padding(0, 2)
 )
 
 // View renders the UI
 func (m Model) View() string {
 	if m.err != nil {
 		return errorStyle.Render(fmt.Sprintf("Error: %v\n\nPress q to quit.", m.err))
+	}
+
+	// Handle input modes
+	if m.inputMode != InputNone {
+		return m.renderInputMode()
 	}
 
 	var b strings.Builder
@@ -63,6 +79,13 @@ func (m Model) View() string {
 	b.WriteString("\n")
 	b.WriteString(m.renderSection("Applications Recording Audio", ViewSourceOutputs, m.sourceOutputs))
 	b.WriteString("\n")
+
+	// Temporary message (if any)
+	if m.message != "" {
+		b.WriteString("\n")
+		b.WriteString(errorStyle.Render("⚠ " + m.message))
+		b.WriteString("\n")
+	}
 
 	// Help text
 	b.WriteString(m.renderHelp())
@@ -136,7 +159,12 @@ func (m Model) renderSink(sink models.Sink, index int, view ViewMode) string {
 		muteIndicator = " [MUTED]"
 	}
 
-	line := fmt.Sprintf("%s  %s%s", sink.Description, volumeBar, muteIndicator)
+	virtualIndicator := ""
+	if sink.IsVirtual {
+		virtualIndicator = " [VIRTUAL]"
+	}
+
+	line := fmt.Sprintf("%s  %s%s%s", sink.Description, volumeBar, muteIndicator, virtualIndicator)
 
 	// Apply styling
 	if sink.Muted {
@@ -159,7 +187,12 @@ func (m Model) renderSource(source models.Source, index int, view ViewMode) stri
 		muteIndicator = " [MUTED]"
 	}
 
-	line := fmt.Sprintf("%s  %s%s", source.Description, volumeBar, muteIndicator)
+	virtualIndicator := ""
+	if source.IsVirtual {
+		virtualIndicator = " [VIRTUAL]"
+	}
+
+	line := fmt.Sprintf("%s  %s%s%s", source.Description, volumeBar, muteIndicator, virtualIndicator)
 
 	if source.Muted {
 		line = mutedStyle.Render(line)
@@ -239,7 +272,117 @@ func renderVolumeBar(volume float32, muted bool) string {
 
 // renderHelp renders the help text
 func (m Model) renderHelp() string {
-	return helpStyle.Render(
-		"↑/↓: navigate  ←/→: volume  Tab: switch section  M: mute  R: refresh  Q: quit",
-	)
+	baseHelp := "↑/↓: navigate  ←/→: volume  Tab: switch  M: mute  R: refresh"
+
+	switch m.currentView {
+	case ViewSinks, ViewSources:
+		return helpStyle.Render(baseHelp + "  C: create virtual  D: delete  L: loopback  Q: quit")
+	case ViewSinkInputs, ViewSourceOutputs:
+		return helpStyle.Render(baseHelp + "  Enter: route app  Q: quit")
+	}
+
+	return helpStyle.Render(baseHelp + "  Q: quit")
+}
+
+// renderInputMode renders the input mode UI
+func (m Model) renderInputMode() string {
+	var b strings.Builder
+
+	switch m.inputMode {
+	case InputCreateSink:
+		b.WriteString(inputStyle.Render(" Create Virtual Output Device "))
+		b.WriteString("\n\n")
+		b.WriteString("Enter device name: ")
+		b.WriteString(m.inputValue)
+		b.WriteString("_\n\n")
+		b.WriteString(helpStyle.Render("Enter: create  Esc: cancel"))
+
+	case InputCreateSource:
+		b.WriteString(inputStyle.Render(" Create Virtual Input Device "))
+		b.WriteString("\n\n")
+		b.WriteString("Enter device name: ")
+		b.WriteString(m.inputValue)
+		b.WriteString("_\n\n")
+		b.WriteString(helpStyle.Render("Enter: create  Esc: cancel"))
+
+	case InputRouteSinkInput:
+		if m.cursor >= len(m.sinkInputs) {
+			return "Error: Invalid selection"
+		}
+		app := m.sinkInputs[m.cursor]
+		b.WriteString(inputStyle.Render(fmt.Sprintf(" Route: %s ", app.AppName)))
+		b.WriteString("\n\n")
+		b.WriteString("Select destination output device:\n\n")
+
+		for i, sink := range m.sinks {
+			if i == m.routingCursor {
+				b.WriteString(routingStyle.Render(fmt.Sprintf("▶ %s\n", sink.Description)))
+			} else {
+				b.WriteString(itemStyle.Render(fmt.Sprintf("  %s\n", sink.Description)))
+			}
+		}
+
+		b.WriteString("\n")
+		b.WriteString(helpStyle.Render("↑/↓: navigate  Enter: confirm  Esc: cancel"))
+
+	case InputRouteSourceOutput:
+		if m.cursor >= len(m.sourceOutputs) {
+			return "Error: Invalid selection"
+		}
+		app := m.sourceOutputs[m.cursor]
+		b.WriteString(inputStyle.Render(fmt.Sprintf(" Route: %s ", app.AppName)))
+		b.WriteString("\n\n")
+		b.WriteString("Select destination input device:\n\n")
+
+		for i, source := range m.sources {
+			if i == m.routingCursor {
+				b.WriteString(routingStyle.Render(fmt.Sprintf("▶ %s\n", source.Description)))
+			} else {
+				b.WriteString(itemStyle.Render(fmt.Sprintf("  %s\n", source.Description)))
+			}
+		}
+
+		b.WriteString("\n")
+		b.WriteString(helpStyle.Render("↑/↓: navigate  Enter: confirm  Esc: cancel"))
+
+	case InputCreateLoopback:
+		if m.loopbackStep == 0 {
+			b.WriteString(inputStyle.Render(" Create Loopback "))
+			b.WriteString("\n\n")
+			b.WriteString("Step 1: Select SOURCE (what to loop FROM):\n\n")
+
+			for i, source := range m.sources {
+				if i == m.routingCursor {
+					b.WriteString(routingStyle.Render(fmt.Sprintf("▶ %s\n", source.Description)))
+				} else {
+					b.WriteString(itemStyle.Render(fmt.Sprintf("  %s\n", source.Description)))
+				}
+			}
+
+			b.WriteString("\n")
+			b.WriteString(helpStyle.Render("↑/↓: navigate  Enter: next  Esc: cancel"))
+		} else {
+			sourceName := ""
+			if m.loopbackSource < len(m.sources) {
+				sourceName = m.sources[m.loopbackSource].Description
+			}
+			b.WriteString(inputStyle.Render(" Create Loopback "))
+			b.WriteString("\n\n")
+			b.WriteString(fmt.Sprintf("From: %s\n\n", sourceName))
+			b.WriteString("Step 2: Select SINK (what to loop TO):\n\n")
+
+			for i, sink := range m.sinks {
+				if i == m.routingCursor {
+					b.WriteString(routingStyle.Render(fmt.Sprintf("▶ %s\n", sink.Description)))
+				} else {
+					b.WriteString(itemStyle.Render(fmt.Sprintf("  %s\n", sink.Description)))
+				}
+			}
+
+			b.WriteString("\n")
+			b.WriteString(helpStyle.Render("↑/↓: navigate  Enter: create  Esc: cancel"))
+		}
+	}
+
+	return b.String()
 }

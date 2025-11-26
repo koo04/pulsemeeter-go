@@ -59,13 +59,36 @@ func (pc *PulseClient) ListSinks() ([]Sink, error) {
 			description = string(desc)
 		}
 
+		// Detect if this is a virtual device (null sink)
+		// Works with both PulseAudio and PipeWire
+		// Check multiple indicators:
+		// 1. Driver is module-null-sink.c (PulseAudio)
+		// 2. Sink name starts with virtual_sink_ or virtual_source_ (our created devices)
+		// 3. device.class is "abstract" or empty (virtual devices)
+		// 4. ModuleIndex is not 4294967295 (max uint32, indicating system device)
+		isVirtual := s.Driver == "module-null-sink.c"
+		if !isVirtual {
+			// Check if this is a virtual device by name (our convention)
+			if len(s.SinkName) >= 13 && s.SinkName[:13] == "virtual_sink_" {
+				isVirtual = true
+			}
+		}
+		if !isVirtual {
+			// Check if device.class indicates it's virtual
+			if deviceClass, ok := s.Properties["device.class"]; ok {
+				dc := string(deviceClass)
+				// PipeWire virtual devices often have empty device.class or "abstract"
+				isVirtual = dc == "abstract" || (dc == "" && s.ModuleIndex != 4294967295)
+			}
+		}
+
 		sink := Sink{
 			Index:       s.SinkIndex,
 			Name:        s.SinkName,
 			Description: description,
 			Volume:      avgVolume,
 			Muted:       s.Mute,
-			IsVirtual:   false, // We'll mark virtual ones later
+			IsVirtual:   isVirtual,
 			ModuleIndex: s.ModuleIndex,
 		}
 		sinks = append(sinks, sink)
@@ -101,13 +124,35 @@ func (pc *PulseClient) ListSources() ([]Source, error) {
 			description = string(desc)
 		}
 
+		// Detect if this is a virtual device (monitor source from null sink)
+		// Works with both PulseAudio and PipeWire
+		// Check multiple indicators:
+		// 1. Driver is module-null-sink.c (PulseAudio)
+		// 2. Source name starts with virtual_source_ (our created devices)
+		// 3. device.class is "abstract" or empty (virtual devices)
+		// 4. ModuleIndex is not 4294967295 (max uint32, indicating system device)
+		isVirtual := s.Driver == "module-null-sink.c"
+		if !isVirtual {
+			// Check if this is a virtual device by name (our convention)
+			if len(s.SourceName) >= 15 && s.SourceName[:15] == "virtual_source_" {
+				isVirtual = true
+			}
+		}
+		if !isVirtual {
+			// Check if device.class indicates it's virtual
+			if deviceClass, ok := s.Properties["device.class"]; ok {
+				dc := string(deviceClass)
+				isVirtual = dc == "abstract" || (dc == "" && s.ModuleIndex != 4294967295)
+			}
+		}
+
 		source := Source{
 			Index:       s.SourceIndex,
 			Name:        s.SourceName,
 			Description: description,
 			Volume:      avgVolume,
 			Muted:       s.Mute,
-			IsVirtual:   false,
+			IsVirtual:   isVirtual,
 			ModuleIndex: s.ModuleIndex,
 		}
 		sources = append(sources, source)
@@ -379,4 +424,112 @@ func (pc *PulseClient) SetSourceOutputMute(sourceOutputIndex uint32, muted bool)
 	}
 
 	return nil
+}
+
+// CreateVirtualSink creates a null sink (virtual output device)
+func (pc *PulseClient) CreateVirtualSink(name string, description string) (uint32, error) {
+	args := fmt.Sprintf("sink_name=%s sink_properties=device.description=\"%s\"", name, description)
+
+	var reply proto.LoadModuleReply
+	err := pc.client.RawRequest(&proto.LoadModule{
+		Name: "module-null-sink",
+		Args: args,
+	}, &reply)
+
+	if err != nil {
+		return 0, fmt.Errorf("failed to create virtual sink: %w", err)
+	}
+
+	return reply.ModuleIndex, nil
+}
+
+// CreateVirtualSource creates a virtual source (virtual input device)
+func (pc *PulseClient) CreateVirtualSource(name string, description string) (uint32, error) {
+	// First create a null sink, then use its monitor as the source
+	args := fmt.Sprintf("source_name=%s source_properties=device.description=\"%s\"", name, description)
+
+	var reply proto.LoadModuleReply
+	err := pc.client.RawRequest(&proto.LoadModule{
+		Name: "module-null-sink",
+		Args: args,
+	}, &reply)
+
+	if err != nil {
+		return 0, fmt.Errorf("failed to create virtual source: %w", err)
+	}
+
+	return reply.ModuleIndex, nil
+}
+
+// DeleteVirtualDevice removes a virtual device by unloading its module
+func (pc *PulseClient) DeleteVirtualDevice(moduleIndex uint32) error {
+	err := pc.client.RawRequest(&proto.UnloadModule{
+		ModuleIndex: moduleIndex,
+	}, nil)
+
+	if err != nil {
+		return fmt.Errorf("failed to delete virtual device: %w", err)
+	}
+
+	return nil
+}
+
+// CreateLoopback creates a loopback from a source to a sink
+// This allows you to hear audio from a virtual sink on a physical output
+func (pc *PulseClient) CreateLoopback(sourceName string, sinkName string) (uint32, error) {
+	args := fmt.Sprintf("source=%s sink=%s", sourceName, sinkName)
+
+	var reply proto.LoadModuleReply
+	err := pc.client.RawRequest(&proto.LoadModule{
+		Name: "module-loopback",
+		Args: args,
+	}, &reply)
+
+	if err != nil {
+		return 0, fmt.Errorf("failed to create loopback: %w", err)
+	}
+
+	return reply.ModuleIndex, nil
+}
+
+// MoveSinkInputToSink moves an application's audio output to a different sink
+func (pc *PulseClient) MoveSinkInputToSink(sinkInputIndex uint32, sinkIndex uint32) error {
+	err := pc.client.RawRequest(&proto.MoveSinkInput{
+		SinkInputIndex: sinkInputIndex,
+		DeviceIndex:    sinkIndex,
+	}, nil)
+
+	if err != nil {
+		return fmt.Errorf("failed to move sink input: %w", err)
+	}
+
+	return nil
+}
+
+// MoveSourceOutputToSource moves an application's audio input to a different source
+func (pc *PulseClient) MoveSourceOutputToSource(sourceOutputIndex uint32, sourceIndex uint32) error {
+	err := pc.client.RawRequest(&proto.MoveSourceOutput{
+		SourceOutputIndex: sourceOutputIndex,
+		DeviceIndex:       sourceIndex,
+	}, nil)
+
+	if err != nil {
+		return fmt.Errorf("failed to move source output: %w", err)
+	}
+
+	return nil
+}
+
+// GetModuleInfo retrieves information about loaded modules to identify virtual devices
+func (pc *PulseClient) GetModuleInfo(moduleIndex uint32) (*proto.GetModuleInfoReply, error) {
+	var reply proto.GetModuleInfoReply
+	err := pc.client.RawRequest(&proto.GetModuleInfo{
+		ModuleIndex: moduleIndex,
+	}, &reply)
+
+	if err != nil {
+		return nil, fmt.Errorf("failed to get module info: %w", err)
+	}
+
+	return &reply, nil
 }
